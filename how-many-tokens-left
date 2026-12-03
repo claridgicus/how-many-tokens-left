@@ -1072,6 +1072,12 @@ def _find_layer_shell_lib() -> str | None:
     return name
 
 
+def screenshot_path() -> Path:
+    pics = Path(os.environ.get("XDG_PICTURES_DIR") or Path.home() / "Pictures")
+    pics.mkdir(parents=True, exist_ok=True)
+    return pics / f"tokens-left-{datetime.now():%Y%m%d-%H%M%S-%f}.png"
+
+
 def capture_panel(path: str | None = None, copy: bool = True) -> str:
     """Screenshot the open dropdown with grim; returns the saved path."""
     import shutil
@@ -1093,9 +1099,7 @@ def capture_panel(path: str | None = None, copy: bool = True) -> str:
     if not geom:
         raise QuotaError("dropdown isn't open (or not on Hyprland); use your own screenshot tool with `popover --pin`")
     if not path:
-        pics = Path(os.environ.get("XDG_PICTURES_DIR") or Path.home() / "Pictures")
-        pics.mkdir(parents=True, exist_ok=True)
-        path = str(pics / f"tokens-left-{datetime.now():%Y%m%d-%H%M%S}.png")
+        path = str(screenshot_path())
     subprocess.run(["grim", "-g", geom, path], check=True, timeout=10)
     if copy and shutil.which("wl-copy"):
         with open(path, "rb") as fh:
@@ -1195,6 +1199,8 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
 
     css = f"""
     window.hmtl {{ background: transparent; }}
+    /* Give GTK a buffer to map even when the dismissal surface is empty. */
+    window.hmtl-backdrop {{ background: rgba(0, 0, 0, 0.004); }}
     .hmtl-panel {{
         background: {colors['background']};
         color: {colors['foreground']};
@@ -1294,7 +1300,7 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
             head.append(label(f"updated {ago(snap.fetched_at if snap else 0)}", "hmtl-dim", "hmtl-small"))
         btn = Gtk.Button(label="󰑐")
         btn.add_css_class("hmtl-btn")
-        btn.set_tooltip_text("Refresh now")
+        btn.update_property([Gtk.AccessibleProperty.LABEL], ["Refresh now"])
         btn.connect("clicked", lambda *_: signal_running(signal.SIGUSR2))
         head.append(btn)
         panel.append(head)
@@ -1353,7 +1359,7 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
 
     app = Gtk.Application(application_id=None)
     state = {"mtime": 0.0, "was_active": False, "pinned": pin, "flash": "",
-             "flash_until": 0.0, "built_at": 0.0, "visible": False}
+             "flash_until": 0.0, "built_at": 0.0, "visible": False, "shown_at": 0.0}
     ui = {}
 
     def rebuild():
@@ -1393,16 +1399,50 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
             pass
         signal_running(signal.SIGUSR1)  # bars pick up / drop the "open" class
 
+    backdrops = []
+
+    def clear_backdrops():
+        for backdrop in backdrops:
+            backdrop.destroy()
+        backdrops.clear()
+
+    def update_input():
+        clear_backdrops()
+        modal = not state["pinned"] and pc["close_on_focus_loss"]
+        if modal:
+            for monitor in Gdk.Display.get_default().get_monitors():
+                backdrop = Gtk.Window()
+                backdrop.set_decorated(False)
+                backdrop.add_css_class("hmtl-backdrop")
+                LayerShell.init_for_window(backdrop)
+                LayerShell.set_namespace(backdrop, APP + "-backdrop")
+                LayerShell.set_monitor(backdrop, monitor)
+                LayerShell.set_layer(backdrop, LayerShell.Layer.TOP)
+                LayerShell.set_keyboard_mode(backdrop, LayerShell.KeyboardMode.NONE)
+                for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+                    LayerShell.set_anchor(backdrop, edge, True)
+                click = Gtk.GestureClick()
+                click.set_button(0)
+                click.connect("pressed", lambda *_: hide())
+                backdrop.add_controller(click)
+                backdrops.append(backdrop)
+                backdrop.set_visible(True)
+        LayerShell.set_keyboard_mode(ui["win"], LayerShell.KeyboardMode.EXCLUSIVE if modal
+                                     else LayerShell.KeyboardMode.ON_DEMAND)
+
     def show(pinned=False):
         win = ui["win"]
         state["pinned"] = pinned
         state["was_active"] = False
+        state["shown_at"] = time.monotonic()
         if time.time() - state["built_at"] > 15 or state["pinned"]:
             rebuild()
         place(win)
+        update_input()
+        state["visible"] = True
         win.set_visible(True)
         win.present()
-        state["visible"] = True
+        ui["panel"].grab_focus()
         set_open(True)
         # Opening the panel asks the bar for fresh numbers if they're old.
         snap = load_cache()
@@ -1412,8 +1452,11 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
     def hide():
         if not state["visible"]:
             return
-        ui["win"].set_visible(False)
         state["visible"] = False
+        ui["win"].set_visible(False)
+        # A fresh Wayland surface gets a new keyboard enter on the next map.
+        ui["win"].unrealize()
+        clear_backdrops()
         state["pinned"] = False
         set_open(False)
 
@@ -1432,22 +1475,25 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
         win.set_decorated(False)
         win.set_resizable(False)
         win.set_hide_on_close(True)
+        win.connect("close-request", lambda *_: (hide(), True)[1])
 
         LayerShell.init_for_window(win)
         LayerShell.set_namespace(win, APP)
-        LayerShell.set_layer(win, LayerShell.Layer.TOP)
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
         LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
         LayerShell.set_exclusive_zone(win, 0)  # sit below the bar, don't push windows
         LayerShell.set_anchor(win, LayerShell.Edge.TOP, True)
 
         panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         panel.add_css_class("hmtl-panel")
+        panel.set_focusable(True)  # its children are replaced on each refresh
         panel.set_size_request(pc["width"], -1)
         win.set_child(panel)
         ui["win"], ui["panel"] = win, panel
         rebuild()
 
         keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
 
         def flash(msg, secs=4):
             state["flash"], state["flash_until"] = msg, time.time() + secs
@@ -1456,8 +1502,18 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
 
         def shoot():
             try:
-                path = capture_panel()
-                flash("󰄀 saved " + path.replace(str(Path.home()), "~") + " (copied)")
+                snapshot = Gtk.Snapshot.new()
+                win.snapshot_child(panel, snapshot)
+                node = snapshot.to_node()
+                ok, bounds = panel.compute_bounds(win)
+                if node is None or not ok:
+                    raise QuotaError("panel is not ready")
+                texture = win.get_renderer().render_texture(node, bounds)
+                png = texture.save_to_png_bytes()
+                path = screenshot_path()
+                path.write_bytes(png.get_data())
+                copied = panel.get_clipboard().set_content(Gdk.ContentProvider.new_for_bytes("image/png", png))
+                flash("󰄀 saved " + str(path).replace(str(Path.home()), "~") + (" (copied)" if copied else ""))
             except Exception as e:  # noqa: BLE001 - show anything
                 flash(f"screenshot failed: {e}")
             return False
@@ -1466,9 +1522,10 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
             if kv == Gdk.KEY_Escape:
                 hide()
             elif kv in (Gdk.KEY_s, Gdk.KEY_S):
-                GLib.timeout_add(120, shoot)  # let any key-repeat redraw settle
+                shoot()
             elif kv in (Gdk.KEY_p, Gdk.KEY_P):
                 state["pinned"] = not state["pinned"]
+                update_input()
                 flash("󰐃 pinned — stays open for other tools" if state["pinned"] else "unpinned", 2)
             elif kv in (Gdk.KEY_r, Gdk.KEY_R):
                 signal_running(signal.SIGUSR2)
@@ -1495,13 +1552,15 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
                 mtime = CACHE_PATH.stat().st_mtime
             except OSError:
                 mtime = 0
+            if (state["visible"] and not state["pinned"] and not state["was_active"]
+                    and time.monotonic() - state["shown_at"] > 15):
+                hide()
             if mtime != state["mtime"] or (state["visible"] and time.time() - state["built_at"] > 30):
                 state["mtime"] = mtime
                 rebuild()
             return True
         GLib.timeout_add_seconds(2, tick)
 
-        win.realize()  # create the surface + renderer now, not on first click
         if show_on_start:
             show(pin)
 
