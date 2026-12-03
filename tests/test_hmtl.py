@@ -119,6 +119,88 @@ class Rendering(unittest.TestCase):
         self.assertEqual(hmtl.fmt_reset(None, now), "—")
 
 
+def weekly(provider="claude", used=0.0, days_left=3.5, now=1_000_000_000.0, email="a@x.com", hourly_burn=None):
+    a = acct(provider, email)
+    a.windows["7d"] = hmtl.Window(used, now + days_left * 86400)
+    if hourly_burn is not None:
+        a.windows["7d"].samples = [[now - 3600, used - hourly_burn], [now, used]]
+    return a
+
+
+class Runout(unittest.TestCase):
+    now = 1_000_000_000.0
+
+    def test_runs_out_before_reset(self):
+        # 60% used, 8 points in the last hour. The remaining 40 last five hours.
+        eta, to_reset = hmtl.runout([weekly(used=60, days_left=4, hourly_burn=8)], now=self.now)
+        self.assertAlmostEqual(eta, 5 * 3600, delta=1)
+        self.assertAlmostEqual(to_reset, 4 * 86400, delta=1)
+        self.assertEqual(hmtl.fmt_runout(eta, to_reset, self.now), "5h 00m")
+
+    def test_lasts_until_reset(self):
+        # Half a point per hour leaves enough quota for the next 3.5 days.
+        eta, to_reset = hmtl.runout([weekly(used=20, hourly_burn=0.5)], now=self.now)
+        self.assertIsNone(eta)
+        self.assertEqual(hmtl.fmt_runout(eta, to_reset), "lasts")
+
+    def test_empty_now(self):
+        eta, to_reset = hmtl.runout([weekly(used=100)], now=self.now)
+        self.assertEqual(eta, 0)
+        self.assertEqual(hmtl.fmt_runout(eta, to_reset, self.now), "reset 3d 12h")
+
+    def test_empty_reset_unknown_or_due(self):
+        self.assertEqual(hmtl.fmt_runout(0, None, self.now), "reset unknown")
+        self.assertEqual(hmtl.fmt_runout(0, 0, self.now), "reset now")
+
+    def test_empty_pool_shows_earliest_reset(self):
+        accounts = [weekly(used=100, days_left=4), weekly(used=100, days_left=1)]
+        eta, to_reset = hmtl.runout(accounts, now=self.now)
+        self.assertEqual(hmtl.fmt_runout(eta, to_reset, self.now), "reset 1d 0h")
+
+    def test_pools_accounts(self):
+        # Together they have 80 points left and spent 4 in the last hour.
+        accts = [weekly(used=60, days_left=4, email=f"{i}@x.com", hourly_burn=2) for i in range(2)]
+        eta, _ = hmtl.runout(accts, now=self.now)
+        self.assertAlmostEqual(eta, 20 * 3600, delta=1)
+
+    def test_exhausted_accounts_only_contribute_recent_consumption(self):
+        active = weekly(used=90, hourly_burn=5)
+        empty = weekly(used=100, hourly_burn=0)
+        self.assertEqual(hmtl.runout([empty, active], now=self.now)[0], 2 * 3600)
+        empty = weekly(used=100, hourly_burn=5)
+        self.assertEqual(hmtl.runout([empty, active], now=self.now)[0], 3600)
+
+    def test_depletes_before_reset_in_same_ten_minute_interval(self):
+        a = weekly(used=99, hourly_burn=20, days_left=5 / 1440)
+        self.assertAlmostEqual(hmtl.runout([a], now=self.now)[0], 180)
+
+    def test_staggered_resets_redistribute_load(self):
+        # Spend 11 points in the first hour, split 1 + 10. The first
+        # account then refills and joins the second account's remaining 40.
+        a = weekly(used=99, hourly_burn=1, days_left=1/24)
+        b = weekly(used=50, hourly_burn=10)
+        eta, _ = hmtl.runout([a, b], now=self.now)
+        self.assertAlmostEqual(eta, (1 + 140/11) * 3600)
+
+    def test_idle_measured_rate_and_insufficient_history(self):
+        self.assertEqual(hmtl.runout([weekly(used=50, hourly_burn=0)], now=self.now),
+                         (None, 3.5 * 86400))
+        self.assertEqual(hmtl.runout([weekly(used=50)], now=self.now), (None, None))
+        a = weekly(used=50, hourly_burn=2)
+        self.assertEqual(hmtl.runout([a], now=self.now + 3601), (None, None))
+        a.source = "cached"
+        self.assertEqual(hmtl.runout([a], now=self.now), (None, None))
+
+    def test_no_weekly_window(self):
+        self.assertEqual(hmtl.runout([acct("claude")], now=self.now), (None, None))
+
+    def test_bar_shows_runout_instead_of_weekly(self):
+        a = weekly(used=60, days_left=4, now=time.time(), hourly_burn=8)
+        text = hmtl.render_text([a], cfg(), expanded=False)
+        self.assertIn("⏳ 5h", text)
+        self.assertNotIn("7d", text)
+
+
 class Dither(unittest.TestCase):
     def lit(self, data, w, h, rgb):
         """count fill-coloured pixels per column"""
@@ -179,6 +261,26 @@ class SharedPoll(unittest.TestCase):
             snaps = list(pool.map(lambda _: hmtl.shared_poll(cfg(), since), range(4)))
         self.assertEqual(self.calls, 1)
         self.assertTrue(all(s.accounts[0].remaining("7d") == 50 for s in snaps))
+
+    def test_live_history_survives_cache_reload_and_discards_resets(self):
+        now = 1_000_000
+        a = weekly(used=80, now=now)
+        previous = hmtl.Snapshot([a], now, now)  # legacy cache with no history
+        for i in range(1, 16):
+            when = now + i * 300
+            current = weekly(used=80 + i, now=now)
+            current.windows["7d"].resets_at += i % 3  # upstream clock jitter
+            hmtl.record_samples([current], previous, when)
+            previous = hmtl.Snapshot([current], when, when)
+            hmtl.save_cache(previous)
+            previous = hmtl.load_cache()
+        w = previous.accounts[0].windows["7d"]
+        self.assertEqual(len(w.samples), 13)
+        self.assertEqual(hmtl.runout(previous.accounts, now=when)[0], 1500)
+        for current in (weekly(used=2, now=now), weekly(used=99, now=now + 86400)):
+            hmtl.record_samples([current], previous, when + 300)
+            self.assertEqual(len(current.windows["7d"].samples), 1)
+            self.assertEqual(hmtl.runout([current], now=when + 300), (None, None))
 
     def test_failed_poll_keeps_previous_numbers(self):
         hmtl.shared_poll(cfg(), time.time())

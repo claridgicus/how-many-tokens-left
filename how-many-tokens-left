@@ -175,6 +175,7 @@ class QuotaError(Exception):
 class Window:
     used: float  # percent 0-100
     resets_at: float | None = None  # epoch seconds
+    samples: list[list[float]] = field(default_factory=list)  # [poll time, percent used]
 
     @property
     def remaining(self) -> float:
@@ -435,6 +436,109 @@ def provider_summary(accounts: list[Account], cfg: dict) -> dict[str, dict]:
     return out
 
 
+WINDOW_SECONDS = {FIVE_HOUR: 5 * 3600, WEEKLY: 7 * 86400}
+
+
+RATE_LOOKBACK = 3600
+MIN_RATE_SPAN = 600
+
+
+def record_samples(accounts: list[Account], previous: Snapshot | None, now: float) -> None:
+    prior = {(a.provider, a.email): a for a in previous.accounts} if previous else {}
+    for a in accounts:
+        if a.disabled or a.source != "live":
+            continue
+        old = prior.get((a.provider, a.email))
+        for name, w in a.windows.items():
+            before = old.windows.get(name) if old and not old.disabled and old.source == "live" else None
+            samples = []
+            # A relative reset time can jitter by a few seconds between polls.
+            if (before and before.resets_at and w.resets_at
+                    and abs(before.resets_at - w.resets_at) < 60 and before.used <= w.used):
+                history = before.samples or [[previous.fetched_at, before.used]]
+                samples = [point for point in history if now - RATE_LOOKBACK <= point[0] < now]
+                if samples and int(samples[-1][0] // 60) == int(now // 60):
+                    samples.pop()  # repeated manual refreshes share one minute bucket
+            w.samples = samples + [[now, w.used]]
+
+
+def runout(accounts: list[Account], win: str = WEEKLY, now: float | None = None) -> tuple[float | None, float | None]:
+    """Time to exhaustion at the recent measured pace, and time to the next reset.
+
+    (None, None) means insufficient data. A known reset with no ETA means
+    the pool lasts through the forecast horizon. Estimates use the balance
+    and rate from the same poll.
+    """
+    now = time.time() if now is None else now
+    active = [a for a in accounts if not a.disabled]
+    if any(a.source != "live" for a in active):
+        return None, None
+    windows = [a.windows[win] for a in active if win in a.windows]
+    if not windows or any(w.resets_at is None or w.resets_at <= now for w in windows):
+        return None, None
+    to_reset = min(w.resets_at for w in windows) - now
+    # A live account without an active window has its full quota available.
+    remaining = [w.remaining for w in windows] + [100.0] * (len(active) - len(windows))
+    if not any(remaining):
+        return 0.0, to_reset
+
+    rate = 0.0
+    for w in windows:
+        if len(w.samples) < 2:
+            return None, None
+        start, used = w.samples[0]
+        measured_at = w.samples[-1][0]
+        elapsed = measured_at - start
+        if not MIN_RATE_SPAN <= elapsed <= RATE_LOOKBACK or not 0 <= now - measured_at <= RATE_LOOKBACK:
+            return None, None
+        rate += (w.used - used) / elapsed
+    if rate <= 0:
+        return None, to_reset
+
+    # Spend up to each exact reset instant. Split demand equally among
+    # nonempty accounts, redistributing an empty account's share.
+    measured_at = windows[0].samples[-1][0]
+    horizon = measured_at + WINDOW_SECONDS[win]
+    events = sorted((w.resets_at, i) for i, w in enumerate(windows) if w.resets_at <= horizon)
+    cursor = measured_at
+    for end, index in [*events, (horizon, None)]:
+        draw = rate * (end - cursor)
+        available = sum(remaining)
+        if draw > available:
+            return cursor - measured_at + available / rate, to_reset
+        if index is None:
+            break
+        share = 0.0
+        for count, balance in enumerate(sorted(remaining)):
+            share = draw / (len(remaining) - count)
+            if share <= balance:
+                break
+            draw -= balance
+        remaining = [max(0.0, balance - share) for balance in remaining]
+        remaining[index] = 100.0
+        cursor = end
+    return None, to_reset
+
+
+def fmt_runout(eta: float | None, to_reset: float | None, now: float | None = None) -> str:
+    if eta is None:
+        return "lasts" if to_reset is not None else "?"
+    now = now or time.time()
+    if eta <= 0:
+        return "reset " + fmt_reset(now + to_reset, now) if to_reset is not None else "reset unknown"
+    return fmt_reset(now + eta, now)
+
+
+def runout_severity(eta: float | None, cfg: dict) -> str:
+    if eta is None:
+        return "ok"
+    if eta < 12 * 3600:
+        return "critical"
+    if eta < 2 * 86400:
+        return "warning"
+    return "ok"
+
+
 def severity(pct: float | None, cfg: dict) -> str:
     if pct is None:
         return "error"
@@ -492,12 +596,22 @@ def meter(pct: float | None, width: int) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-def render_windows(wins: dict[str, float | None], cfg: dict) -> str:
-    """'5h 72% · 7d 38%' with the binding (smallest) window highlighted."""
+def render_runout(accounts: list[Account], cfg: dict) -> str:
+    """'⏳ 2d 4h' — time until the weekly quota runs dry at the recent pace."""
+    eta, to_reset = runout(accounts)
+    return span(esc("⏳ " + fmt_runout(eta, to_reset)), cfg["colors"][runout_severity(eta, cfg)], bold=True)
+
+
+def render_windows(wins: dict[str, float | None], cfg: dict, accounts: list[Account] | None = None) -> str:
+    """'5h 72% · 7d 38%' with the binding (smallest) window highlighted.
+    Given accounts, the weekly window shows its run-out time instead."""
     known = [v for v in wins.values() if v is not None]
     lowest = min(known) if known else None
     parts = []
     for win, val in wins.items():
+        if accounts is not None and win == WEEKLY and runout(accounts)[1] is not None:
+            parts.append(render_runout(accounts, cfg))
+            continue
         txt = f"{win} {fmt_pct(val)}"
         if val is not None and val == lowest:
             parts.append(span(esc(txt), cfg["colors"][severity(val, cfg)], bold=True))
@@ -521,7 +635,8 @@ def render_text(accounts: list[Account], cfg: dict, expanded: bool) -> str:
                 per.append(f"{esc(a.label)} {span(fmt_pct(eff), col, bold=True)}")
             chunks.append(f"{icon} " + span(" · ", cfg["colors"]["dim"]).join(per))
         else:
-            chunks.append(f"{icon} {render_windows(wins, cfg)}")
+            accts = [a for a in accounts if a.provider == provider]
+            chunks.append(f"{icon} {render_windows(wins, cfg, accts)}")
     if not chunks:
         return f"{icons.get('default', '')} –"
     return span("  │  ", cfg["colors"]["dim"]).join(chunks)
@@ -539,7 +654,8 @@ def render_tooltip(accounts: list[Account], cfg: dict, fetched_at: float) -> str
         icon = cfg["icons"].get(provider, cfg["icons"].get("default", ""))
         how = {"mean": "pool", "min": "worst", "sum": "total"}.get(cfg["aggregate"], "")
         lines.append("")
-        lines.append(f"{icon} {span(provider.title(), bold=True)}  {span(how, cfg['colors']['dim'])} {render_windows(wins, cfg)}")
+        lines.append(f"{icon} {span(provider.title(), bold=True)}  {span(how, cfg['colors']['dim'])} {render_windows(wins, cfg)}"
+                     + (f"  {render_runout([a for a in accounts if a.provider == provider], cfg)}" if WEEKLY in wins else ""))
         for a in [a for a in accounts if a.provider == provider]:
             name = esc(a.label.ljust(label_w))
             if a.source == "none":
@@ -559,6 +675,8 @@ def render_tooltip(accounts: list[Account], cfg: dict, fetched_at: float) -> str
                     + span(fmt_pct(rem).rjust(4), col, bold=bold)
                     + span(" ↻ " + fmt_reset(w.resets_at if w else None).ljust(7), cfg["colors"]["dim"])
                 )
+            if WEEKLY in wins:
+                cells.append(render_runout([a], cfg))
             tag = ""
             if a.source == "cached":
                 tag = span("  (cached)", cfg["colors"]["warning"])
@@ -677,15 +795,17 @@ def load_cache() -> Snapshot | None:
     return Snapshot(accounts, fetched, data.get("attempted_at", fetched), data.get("error", ""))
 
 
-def poll(cfg: dict) -> Snapshot:
+def poll(cfg: dict, previous: Snapshot | None) -> Snapshot:
     """Fetch now, keeping the previous accounts if the poll fails."""
     if os.environ.get("HMTL_DEMO"):
         return demo_snapshot()
     now = time.time()
     try:
-        snap = Snapshot(fetch_all(cfg), now, now)
+        accounts = fetch_all(cfg)
+        record_samples(accounts, previous, now)
+        snap = Snapshot(accounts, now, now)
     except QuotaError as e:
-        prev = load_cache() or Snapshot([])
+        prev = previous or Snapshot([])
         snap = Snapshot(prev.accounts, prev.fetched_at, now, str(e))
     save_cache(snap)
     return snap
@@ -704,7 +824,7 @@ def shared_poll(cfg: dict, newer_than: float) -> Snapshot:
         snap = load_cache()
         if snap and snap.attempted_at >= newer_than:
             return snap
-        return poll(cfg)
+        return poll(cfg, snap)
 
 
 def is_expanded() -> bool:
@@ -800,7 +920,7 @@ def cmd_waybar(cfg: dict) -> int:
 
 
 def cmd_once(cfg: dict) -> int:
-    snap = poll(cfg)
+    snap = shared_poll(cfg, time.time())
     emit(render_snapshot(snap, cfg))
     return 1 if snap.error else 0
 
@@ -810,13 +930,11 @@ RESET = "\033[0m"
 
 
 def cmd_status(cfg: dict, as_json: bool) -> int:
-    try:
-        accounts = fetch_all(cfg)
-    except QuotaError as e:
-        print(f"{APP}: {e}", file=sys.stderr)
+    snap = shared_poll(cfg, time.time())
+    if snap.error:
+        print(f"{APP}: {snap.error}", file=sys.stderr)
         return 1
-    now = time.time()
-    save_cache(Snapshot(accounts, now, now))
+    accounts = snap.accounts
     if as_json:
         summary = provider_summary(accounts, cfg)
         print(json.dumps({
@@ -1127,12 +1245,26 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
         d = int(time.time() - ts)
         return "just now" if d < 45 else f"{d // 60}m ago" if d < 3600 else f"{d // 3600}h ago"
 
-    def add_row(grid, row, win, pct, emph, reset=None, show_reset=True):
+    def add_row(grid, row, win, pct, emph, reset=None, show_reset=True, runout_of=None):
         col = colors[severity(pct, cfg)] if pct is not None else colors["dim"]
         grid.attach(label(win, "hmtl-dim", width_chars=3), 0, row, 1, 1)
         grid.attach(DitherBar(pct, col, 1.0 if emph else 0.45), 1, row, 1, 1)
         grid.attach(label(colored_pct(pct, emph), "hmtl-pct", markup=True, xalign=1.0, width_chars=5), 2, row, 1, 1)
-        if show_reset:
+        if win == WEEKLY and runout_of is not None:
+            # weekly: how long until it runs dry at the recent pace
+            eta, to_reset = runout(runout_of)
+            ecol = colors[runout_severity(eta, cfg)]
+            lbl = label(f"<span foreground='{ecol}'>{esc('⏳ ' + fmt_runout(eta, to_reset))}</span>",
+                        "hmtl-small", markup=True, width_chars=9)
+            description = ("Quota exhausted · " + fmt_runout(eta, to_reset) if eta is not None and eta <= 0
+                           else "runs out in " + fmt_runout(eta, to_reset) if eta is not None
+                           else "lasts at the recent pace" if to_reset is not None
+                           else "Waiting for recent live usage readings")
+            if to_reset is not None and (eta is None or eta > 0):
+                description += f" · resets in {fmt_reset(time.time() + to_reset)}"
+            lbl.update_property([Gtk.AccessibleProperty.DESCRIPTION], [description])
+            grid.attach(lbl, 3, row, 1, 1)
+        elif show_reset:
             grid.attach(label("↻ " + fmt_reset(reset), "hmtl-dim", "hmtl-small", width_chars=9), 3, row, 1, 1)
 
     def new_grid():
@@ -1186,7 +1318,8 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
             known = [v for v in wins.values() if v is not None]
             low = min(known) if known else None
             for i, (win, val) in enumerate(wins.items()):
-                add_row(g, i, win, val, val == low, show_reset=False)
+                add_row(g, i, win, val, val == low, show_reset=False,
+                        runout_of=[a for a in accounts if a.provider == provider])
             panel.append(g)
 
         for provider, wins in summary.items():
@@ -1209,7 +1342,7 @@ def cmd_popover(cfg: dict, pin: bool = False, daemon: bool = False) -> int:
                 for i, win in enumerate(wins):
                     rem = a.remaining(win)
                     w = a.windows.get(win)
-                    add_row(g, i, win, rem, rem == eff, w.resets_at if w else None)
+                    add_row(g, i, win, rem, rem == eff, w.resets_at if w else None, runout_of=[a])
                 panel.append(g)
 
         if snap.error:

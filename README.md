@@ -6,20 +6,22 @@ left across every Claude and Codex account in
 data as `management.html#/quota`, without opening a browser.
 
 ```
- 󰚩 5h 68% 7d 36%  │  󰧑 7d 57%
+ 󰚩 5h 68% ⏳ 2h 50m  │  󰧑 ⏳ lasts
 ```
 
 <p align="center"><img src="docs/assets/panel.png" width="420" alt="The dropdown panel with dithered 5-hour and weekly meters per account (demo data)"></p>
 
 **Site:** https://claridgicus.github.io/how-many-tokens-left/
 
-- **Bar:** pooled % left per provider. The smaller window (the one that
-  will stop you first) is coloured and bold, and the other is dimmed.
+- The bar estimates when each provider’s weekly quota will run out using up
+  to an hour of live readings and each account’s reset time. It shows the
+  weekly percentage while gathering ten minutes of readings. `⏳ lasts` means
+  the pool can cover the next seven days at the measured pace.
 - **Hover:** a tooltip with every account, a meter for each window, and the
   time until each window resets.
 - **Click:** opens a dropdown panel under the module. It shows dithered
   progress bars for the overall pool per provider and for each account's
-  5-hour and weekly windows, with reset countdowns. It updates live while
+  5-hour and weekly windows, with weekly run-out estimates. It updates live while
   open. Close it by clicking the module again, pressing Esc, or clicking
   elsewhere.
 - **Right-click:** re-polls now. **Middle-click:** opens the quota dashboard.
